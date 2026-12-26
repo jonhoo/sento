@@ -195,20 +195,71 @@ impl<T> Pool<T> {
     /// The number of `T`s in the pool, including both acquired and free items.
     ///
     /// Since this is a concurrent collection, this number is only a lower bound.
+    #[inline]
     pub fn size(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
 
     // TODO: Add a pub fn try_acquire<N> that returns <= N without calling acquire_new
 
-    fn try_acquire_available<const N: usize>(&self) -> (*const Node<T>, usize) {
-        debug_assert!(N >= 1);
+    #[inline]
+    fn backoff() {
+        #[cfg(not(any(loom, feature = "std")))]
+        core::hint::spin_loop();
+        #[cfg(any(loom, feature = "std"))]
+        crate::sync::yield_now();
+    }
+
+    #[inline]
+    fn try_acquire_one(&self) -> Option<&Node<T>> {
         debug_assert_eq!(core::ptr::null::<Node<T>>() as usize, 0);
 
+        let mut avail = self.head_released.load(Ordering::Acquire);
         loop {
-            let avail = self.head_released.load(Ordering::Acquire);
             if avail.is_null() {
-                return (avail, 0);
+                return None;
+            }
+            debug_assert_ne!(avail, LOCK_BIT as *mut _);
+            if (avail as usize & LOCK_BIT) == 0 {
+                match self.head_released.compare_exchange_weak(
+                    avail,
+                    with_lock_bit(avail),
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // Safety: We hold the lock on the available list, and Nodes are never
+                        // deallocated while the Pool lives.
+                        let rec = unsafe { &*avail };
+                        let next = rec.available_next.load(Ordering::Relaxed);
+                        // NOTE: This releases the lock.
+                        self.head_released.store(next, Ordering::Release);
+                        if !next.is_null() {
+                            rec.available_next
+                                .store(core::ptr::null_mut(), Ordering::Relaxed);
+                        }
+                        return Some(rec);
+                    }
+                    Err(current) => {
+                        avail = current;
+                        Self::backoff();
+                    }
+                }
+            } else {
+                Self::backoff();
+                avail = self.head_released.load(Ordering::Acquire);
+            }
+        }
+    }
+
+    #[inline]
+    fn try_lock_available(&self) -> *mut Node<T> {
+        debug_assert_eq!(core::ptr::null::<Node<T>>() as usize, 0);
+
+        let mut avail = self.head_released.load(Ordering::Acquire);
+        loop {
+            if avail.is_null() {
+                return avail;
             }
             debug_assert_ne!(avail, LOCK_BIT as *mut _);
             if (avail as usize & LOCK_BIT) == 0 {
@@ -223,59 +274,23 @@ impl<T> Pool<T> {
                 // `#[cfg(not(miri))]`, but is `AtomicPtr` with `compare_exchange` with
                 // `#[cfg(miri)]`. It ain't pretty, but should do the job. The issue is tracked in
                 // https://github.com/rust-lang/miri/issues/1993.
-                if self
-                    .head_released
-                    .compare_exchange_weak(
-                        avail,
-                        with_lock_bit(avail),
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-                {
-                    // Safety: We hold the lock on the available list.
-                    let (rec, n) = unsafe { self.try_acquire_available_locked::<N>(avail) };
-                    debug_assert!(n >= 1, "head_available was not null");
-                    debug_assert!(n <= N);
-                    return (rec, n);
-                } else {
-                    #[cfg(not(any(loom, feature = "std")))]
-                    core::hint::spin_loop();
-                    #[cfg(any(loom, feature = "std"))]
-                    crate::sync::yield_now();
+                match self.head_released.compare_exchange_weak(
+                    avail,
+                    with_lock_bit(avail),
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return avail,
+                    Err(current) => {
+                        avail = current;
+                        Self::backoff();
+                    }
                 }
+            } else {
+                Self::backoff();
+                avail = self.head_released.load(Ordering::Acquire);
             }
         }
-    }
-
-    /// # Safety
-    ///
-    /// Must already hold the lock on the available list
-    unsafe fn try_acquire_available_locked<const N: usize>(
-        &self,
-        head: *const Node<T>,
-    ) -> (*const Node<T>, usize) {
-        debug_assert!(N >= 1);
-        debug_assert!(!head.is_null());
-
-        let mut tail = head;
-        let mut n = 1;
-        let mut next = unsafe { &*tail }.available_next.load(Ordering::Relaxed);
-
-        while !next.is_null() && n < N {
-            debug_assert_eq!((next as usize) & LOCK_BIT, 0);
-            tail = next;
-            next = unsafe { &*tail }.available_next.load(Ordering::Relaxed);
-            n += 1;
-        }
-
-        // NOTE: This releases the lock
-        self.head_released.store(next, Ordering::Release);
-        unsafe { &*tail }
-            .available_next
-            .store(core::ptr::null_mut(), Ordering::Relaxed);
-
-        (head, n)
     }
 }
 
@@ -288,8 +303,13 @@ where
     /// If no pre-existing `T` is available, allocates a new `T` using `T::default()`.
     ///
     /// Remember to return the acquired `T`s to the pool using [`Pool::release`].
+    #[inline]
     pub fn acquire(&self) -> Acquired<'_, T> {
-        self.acquire_many::<1>().into_iter().next().expect("N = 1")
+        if let Some(rec) = self.try_acquire_one() {
+            Acquired(rec)
+        } else {
+            Acquired(self.acquire_new())
+        }
     }
 
     /// Acquire `N` `T`s from the pool.
@@ -301,29 +321,59 @@ where
     pub fn acquire_many<const N: usize>(&self) -> [Acquired<'_, T>; N] {
         debug_assert!(N >= 1);
 
-        let (mut head, n) = self.try_acquire_available::<N>();
-        assert!(n <= N);
+        let mut cur: *const Node<T> = self.try_lock_available();
+        let mut locked = !cur.is_null();
+        let mut tail = core::ptr::null::<Node<T>>();
+        let mut i = 0;
 
-        let mut tail = core::ptr::null();
         [(); N].map(|_| {
-            if !head.is_null() {
-                tail = head;
-                // Safety: Nodes are never deallocated.
-                let rec = unsafe { &*head };
-                head = rec.available_next.load(Ordering::Relaxed);
+            i += 1;
+            if !cur.is_null() {
+                debug_assert_eq!((cur as usize) & LOCK_BIT, 0);
+                tail = cur;
+                // Safety: We hold the lock on the available list, and Nodes are never deallocated.
+                let rec = unsafe { &*cur };
+                cur = rec.available_next.load(Ordering::Relaxed);
+                if i == N {
+                    // NOTE: This releases the lock on the available list.
+                    self.head_released.store(cur as *mut _, Ordering::Release);
+                    if !cur.is_null() {
+                        rec.available_next
+                            .store(core::ptr::null_mut(), Ordering::Relaxed);
+                    }
+                }
                 Acquired(rec)
             } else {
-                let rec = self.acquire_new();
-                // Make sure we also link in the newly allocated nodes.
-                if !tail.is_null() {
-                    unsafe { &*tail }
-                        .available_next
-                        .store(rec as *const _ as *mut _, Ordering::Relaxed);
-                }
-                tail = rec as *const _;
+                let (rec, next_locked, next_tail) = self.acquire_many_fallback(locked, tail);
+                locked = next_locked;
+                tail = next_tail;
                 Acquired(rec)
             }
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn acquire_many_fallback(
+        &self,
+        mut locked: bool,
+        tail: *const Node<T>,
+    ) -> (&Node<T>, bool, *const Node<T>) {
+        if locked {
+            // Exhausted all available nodes: release lock before allocating.
+            self.head_released
+                .store(core::ptr::null_mut(), Ordering::Release);
+            locked = false;
+        }
+        let rec = self.acquire_new();
+        // Make sure we also link in the newly allocated nodes.
+        if !tail.is_null() {
+            // Safety: Nodes are never deallocated.
+            unsafe { &*tail }
+                .available_next
+                .store(rec as *const _ as *mut _, Ordering::Relaxed);
+        }
+        (rec, locked, rec as *const _)
     }
 
     pub(crate) fn acquire_new(&self) -> &Node<T>
@@ -368,6 +418,7 @@ impl<T> Pool<T> {
     /// # Panics
     ///
     /// If the [`Acquired`] item was obtained from a different [`Pool`].
+    #[inline]
     pub fn release(&self, rec: Acquired<'_, T>) {
         let rec = rec.0;
         assert!(rec.available_next.load(Ordering::Relaxed).is_null());
@@ -381,6 +432,7 @@ impl<T> Pool<T> {
     /// # Panics
     ///
     /// If the [`Acquired`] item was obtained from a different [`Pool`].
+    #[inline]
     pub fn release_many<const N: usize>(&self, recs: [Acquired<'_, T>; N]) {
         if N == 0 {
             return;
@@ -392,6 +444,7 @@ impl<T> Pool<T> {
         self.push_available(head, tail);
     }
 
+    #[inline]
     fn push_available(&self, head: &Node<T>, tail: &Node<T>) {
         debug_assert!(tail.available_next.load(Ordering::Relaxed).is_null());
         if cfg!(debug_assertions) {
@@ -413,28 +466,23 @@ impl<T> Pool<T> {
             assert_eq!(node as *const _, tail as *const _);
         }
         debug_assert_eq!(head as *const _ as usize & LOCK_BIT, 0);
+        let mut avail = self.head_released.load(Ordering::Relaxed);
         loop {
-            let avail = self.head_released.load(Ordering::Acquire);
             if (avail as usize & LOCK_BIT) == 0 {
                 tail.available_next
                     .store(avail as *mut _, Ordering::Relaxed);
-                if self
-                    .head_released
-                    .compare_exchange_weak(
-                        avail,
-                        head as *const _ as *mut _,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-                {
-                    break;
+                match self.head_released.compare_exchange_weak(
+                    avail,
+                    head as *const _ as *mut _,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => avail = current,
                 }
             } else {
-                #[cfg(not(any(loom, feature = "std")))]
-                core::hint::spin_loop();
-                #[cfg(any(loom, feature = "std"))]
-                crate::sync::yield_now();
+                Self::backoff();
+                avail = self.head_released.load(Ordering::Relaxed);
             }
         }
     }
@@ -495,13 +543,16 @@ impl<T> Drop for Pool<T> {
 
 // Helpers to set and unset the lock bit on a `*mut Node` without losing pointer
 // provenance. See https://github.com/rust-lang/miri/issues/1993 for details.
+#[inline]
 fn with_lock_bit<T>(ptr: *mut Node<T>) -> *mut Node<T> {
     int_to_ptr_with_provenance(ptr as usize | LOCK_BIT, ptr)
 }
 #[allow(dead_code)]
+#[inline]
 fn without_lock_bit<T>(ptr: *mut Node<T>) -> *mut Node<T> {
     int_to_ptr_with_provenance(ptr as usize & !LOCK_BIT, ptr)
 }
+#[inline]
 fn int_to_ptr_with_provenance<T>(addr: usize, prov: *mut T) -> *mut T {
     let ptr = prov.cast::<u8>();
     ptr.wrapping_add(addr.wrapping_sub(ptr as usize)).cast()
