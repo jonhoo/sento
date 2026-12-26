@@ -319,7 +319,9 @@ where
     ///
     /// Remember to return the acquired `T`s to the pool using [`Pool::release_many`].
     pub fn acquire_many<const N: usize>(&self) -> [Acquired<'_, T>; N] {
-        debug_assert!(N >= 1);
+        if N == 0 {
+            return [(); N].map(|_| unreachable!());
+        }
 
         let mut cur: *const Node<T> = self.try_lock_available();
         let mut locked = !cur.is_null();
@@ -733,5 +735,32 @@ mod tests {
             three.0 as *const _ as *mut _
         );
         assert_eq!(three.0.next.load(Ordering::Relaxed), null_mut());
+    }
+
+    #[test]
+    fn acquire_many_zero_does_not_lock() {
+        let list = Pool::<AtomicU8>::new();
+
+        // Empty pool: acquiring zero items should be a no-op.
+        let empty: [_; 0] = list.acquire_many::<0>();
+        assert_eq!(empty.len(), 0);
+        assert_eq!(list.size(), 0);
+
+        // Non-empty free list: acquiring zero items must not retain LOCK_BIT.
+        let rec1 = list.acquire();
+        rec1.store(7, Ordering::Release);
+        list.release(rec1);
+
+        let empty: [_; 0] = list.acquire_many::<0>();
+        assert_eq!(empty.len(), 0);
+        assert_eq!(
+            list.head_released.load(Ordering::Acquire) as usize & super::LOCK_BIT,
+            0
+        );
+
+        let rec2 = list.acquire();
+        assert_eq!(rec2.load(Ordering::Acquire), 7);
+        assert_eq!(list.size(), 1);
+        list.release(rec2);
     }
 }
